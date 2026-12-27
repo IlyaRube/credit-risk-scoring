@@ -28,3 +28,8 @@ artifacts/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Locally downloaded incremental project updates
+credit-risk-scoring-stage*-update.zip
+
+/.pytest_tmp/

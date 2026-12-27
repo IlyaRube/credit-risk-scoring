@@ -110,12 +110,38 @@ def main(argv: list[str] | None = None) -> int:
     subparsers.add_parser("train-baseline", help="Fit baseline models on train; evaluate validation")
     subparsers.add_parser("compare-models", help="Train-only CV and validation model selection")
     subparsers.add_parser("evaluate-test", help="Evaluate the frozen selected model on test once")
+    predict_parser = subparsers.add_parser("predict", help="Offline JSON/CSV scoring with frozen pipeline")
+    predict_parser.add_argument("--input", type=Path, required=True)
+    predict_parser.add_argument("--output", type=Path, required=True)
+    predict_parser.add_argument("--restored", action="store_true", help="Use separately reconstructed pipeline")
+    subparsers.add_parser("model-card", help="Document the original frozen experiment")
+    subparsers.add_parser("restore-model", help="Reconstruct frozen winner on train without scoring test")
     args = parser.parse_args(argv)
 
     if args.command == "check-env":
         return check_environment()
     if args.command == "check-db":
         return check_database()
+
+    # Prediction and model documentation do not require a database connection.
+    if args.command in {"predict", "model-card"}:
+        try:
+            from credit_risk.modeling.predict import predict_file
+            from credit_risk.modeling.release import write_model_card
+
+            reports_dir = Path.cwd() / "reports"
+            if args.command == "model-card":
+                path = write_model_card(reports_dir)
+                print(f"OK: model card: {path}")
+            else:
+                artifact_dir = Path.cwd() / "artifacts" / ("restored" if args.restored else "selected")
+                count = predict_file(args.input, args.output, reports_dir=reports_dir,
+                                     artifact_dir=artifact_dir, restored=args.restored)
+                print(f"OK: predicted {count} client(s). Output: {args.output}")
+            return 0
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     raw_dir = Path.cwd() / "data" / "raw"
     processed_dir = Path.cwd() / "data" / "processed"
@@ -178,6 +204,18 @@ def main(argv: list[str] | None = None) -> int:
                 for name in SPLIT_NAMES:
                     print(f"{name}: {(assignments['split'] == name).sum()}")
                 print(f"Saved in: {processed_dir}")
+                return 0
+
+            if args.command == "restore-model":
+                from credit_risk.modeling.release import restore_frozen_model
+
+                assignments = load_splits(dataset, processed_dir)
+                result = restore_frozen_model(
+                    dataset, assignments, reports_dir=Path.cwd() / "reports",
+                    artifact_dir=Path.cwd() / "artifacts" / "restored",
+                )
+                print(f"OK: reconstructed {result['selected_model']} on train; validation metrics verified.")
+                print("Test not evaluated. Artifact: artifacts/restored/selected.joblib")
                 return 0
 
             if args.command == "train-baseline":

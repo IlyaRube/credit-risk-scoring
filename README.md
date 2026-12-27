@@ -2,7 +2,20 @@
 
 A reproducible educational system for analyzing credit-card payment defaults (UCI dataset 350). **Not for real credit decisions.**
 
-**Current stage: 5, model comparison and final holdout evaluation.** Dummy, logistic regression, Random Forest and histogram gradient boosting; model selection on validation and one-time evaluation of the frozen winner on test. Metrics are generated locally.
+**Current stage: 6, final offline scoring and reproducibility.** Data quality, SQL feature engineering, train-only EDA, baseline and model comparison, frozen test evaluation, JSON/CSV inference and model documentation.
+
+### Measured stage 5 results
+
+The following values are from the original completed experiment, not estimates from the stage 6 code. The final algorithm was chosen by validation ROC-AUC before test evaluation.
+
+| Model | Validation ROC-AUC | Validation AP | Validation F1 |
+|---|---:|---:|---:|
+| Dummy | 0.500000 | 0.221167 | 0.362222 |
+| Logistic Regression | 0.756748 | 0.516231 | 0.520893 |
+| Random Forest | 0.776269 | 0.542365 | 0.540770 |
+| HistGradientBoosting | 0.777227 | 0.541335 | 0.534242 |
+
+The frozen HistGradientBoosting model achieved **test ROC-AUC 0.790371, AP 0.580091, F1 0.552334** on 6,000 held-out clients. The validation-selected threshold was approximately 0.26101717; the predictor uses the full-precision value in metadata. See [comparison](reports/comparison.md), [final test](reports/final_test.md), and the generated [model card](reports/model_card.md). These historical holdout results are not production-quality assurances.
 
 ## Current data pipeline
 
@@ -172,7 +185,7 @@ uv run --locked credit-risk evaluate-test
 type reports\final_test.md
 ```
 
-`evaluate-test` validates the frozen model and metadata, predicts the test partition without fitting, and evaluates using the unchanged validation-selected threshold. It writes a result marker `reports/final_test.json` and refuses subsequent evaluations or new selection in the same checkout. Do not delete the marker to tune against test. If visualization fails after scoring, the JSON still preserves the final metrics. For a clean reproduction on a fresh machine, preserve the published final report as a reference and reconstruct the frozen model in a separate experimental checkout; stage 6 will add an explicit reconstruction/offline-prediction workflow. A local artifact must be retained for prediction; it is not committed.
+`evaluate-test` validates the frozen model and metadata, predicts the test partition without fitting, and evaluates using the unchanged validation-selected threshold. It writes a result marker `reports/final_test.json` and refuses subsequent evaluations or new selection in the same checkout. Do not delete the marker to tune against test. If visualization fails after scoring, the JSON still preserves the final metrics. For a clean reproduction on a fresh machine, preserve the published final report as a reference and reconstruct the frozen model in a separate experimental checkout; stage 6 below provides an explicit reconstruction/offline-prediction workflow. A local artifact must be retained for prediction; it is not committed.
 
 Outputs:
 
@@ -192,4 +205,88 @@ uv run --locked pytest
 
 Unit tests check data integrity, chronology, feature/target separation, deterministic splits and statistical calculations. Stage 3 tests use synthetic data; integration with local PostgreSQL is verified by `make-splits` and `run-eda` CLI runs. GitHub Actions runs unit tests and Ruff, without requiring an external DB.
 
-**Stage 5:** model comparison, train-only CV and frozen final test evaluation implemented; run the commands above to generate real results. **Stage 6:** offline prediction, model card and reproducibility checks. No new model-quality claims exist before the experiments are run.
+**Stage 5:** model comparison, train-only CV and frozen final test evaluation implemented; run the commands above to generate real results. **Stage 6:** offline prediction, model card and frozen-model reconstruction are implemented below. No new model-quality claims are made.
+
+## Stage 6: offline prediction, model card and frozen-model reconstruction
+
+The final model is the original stage 5 winner recorded in `reports/comparison.json` and
+`reports/final_test.json`. Do **not** rerun `compare-models` or `evaluate-test` after the final report
+exists. Do not delete that report to tune the model. Keep the original selected joblib and metadata
+locally or in a trusted backup, along with the frozen reports and split files.
+
+### Predict without PostgreSQL
+
+From the repository root, with the original `artifacts/selected/selected.joblib` and `metadata.json`:
+
+```cmd
+uv run --locked credit-risk predict --input examples\client.json --output artifacts\predictions\client.json
+uv run --locked credit-risk predict --input examples\clients.csv --output artifacts\predictions\clients.csv
+type artifacts\predictions\client.json
+```
+
+The example clients are synthetic and are not test observations. JSON accepts one object or an array
+of objects; CSV accepts a header and any nonempty number of rows. Input must contain all 30 original
+SQL features exactly once per record, without ID or target. JSON numbers (not strings or booleans)
+are accepted; `null` or an empty CSV cell denotes missing data. Non-finite values, fractional category
+codes, unknown fields, duplicate keys/headers and missing columns fail explicitly. Unknown integer
+category codes are handled by the original encoder. Input column order is normalized to the stored
+schema. No new preprocessing is fitted; the saved Pipeline does all transforms and predicts the
+probability of class 1. The output contains `row_number`, `default_probability`, `prediction` and
+`threshold`. Output must be a new JSON or CSV file (never overwrite an existing file).
+
+The predictor does not derive aggregates from history or enforce their financial consistency; clients
+must supply features defined exactly as in `sql/003_feature_dataset.sql` (see examples). The original
+model hash, stored dependency versions and final-report binding are checked before deserializing.
+Joblib can execute arbitrary code: only use trusted local artifacts and reports. A checksum is not an
+authenticity signature. The input is educational and not suitable for real credit decisions.
+
+### Document the evaluated original model
+
+```cmd
+uv run --locked credit-risk model-card
+type reports\model_card.md
+```
+
+The card is generated directly from the frozen stage 5 reports, including actual validation and
+held-out test metrics, threshold, parameters, versions, fingerprints, intended use and limitations.
+No scoring or training occurs. Commit the card and reports, not binary model artifacts or client data.
+
+### Restore on a clean checkout without reselecting or scoring test
+
+Use the original revision of the training code, `uv.lock`, published comparison/final reports and
+verified source snapshot. Prefer copying the original trusted selected artifact and its metadata;
+if unavailable, reconstruct a separate artifact from the frozen configuration:
+
+```cmd
+uv sync --locked
+if not exist .env copy .env.example .env
+docker compose up -d postgres
+uv run --locked credit-risk check-db
+uv run --locked credit-risk fetch-data
+uv run --locked credit-risk load-db
+uv run --locked credit-risk make-splits
+uv run --locked credit-risk restore-model
+uv run --locked credit-risk predict --restored --input examples\client.json --output artifacts\predictions\restored_client.json
+```
+
+`make-splits` reuses existing valid files; if absent, deterministic seed 42 recreates them. Restore
+checks split/development SHA-256 and dependency versions against the frozen comparison. It fits only
+the recorded winner and hyperparameters on train, compares validation metrics at the **unchanged**
+threshold (absolute/relative tolerance 1e-9, exact confusion matrix), and refuses mismatches. No search,
+model reselection, threshold optimization or test scoring occurs. It writes `artifacts/restored/`
+with its own model checksum and original report fingerprints, leaving `artifacts/selected/` and the
+original test evaluation untouched. A restored artifact is not claimed byte-identical or independently
+test-evaluated. If platform or numerical differences prevent reproduction, retain the original artifact;
+do not loosen the tolerance or change the frozen model to match test results.
+
+### Final quality checks
+
+```cmd
+uv run --locked ruff check .
+uv run --locked pytest
+```
+
+The existing GitHub Actions workflow runs Ruff and pytest; unit tests use synthetic data and require
+no PostgreSQL. Integration commands above verify data and restore locally. Review the GitHub Actions
+run after pushing. The final reports remain the authoritative measured model results; no new quality
+claims are made by stage 6. The project is for education, not production lending or real decisions.
